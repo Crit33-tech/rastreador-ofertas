@@ -1,4 +1,5 @@
-"""Rastreador de ofertas y posibles errores de precio en Falabella y Plaza Vea (Perú).
+"""Rastreador de ofertas y posibles errores de precio en tiendas de Perú:
+Falabella, Plaza Vea, Promart, Oechsle y Coolbox.
 
 Uso:
   python tracker.py             una vuelta y avisa por Telegram
@@ -7,6 +8,7 @@ Uso:
   python tracker.py --probar    envía un mensaje de prueba
 """
 import datetime
+import functools
 import html
 import json
 import os
@@ -17,12 +19,19 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CARPETA = Path(__file__).parent
 ESTADO = CARPETA / "estado.json"
 BUSCAR = "https://www.falabella.com.pe/falabella-pe/search?"
-PLAZAVEA = "https://www.plazavea.com.pe/api/catalog_system/pub/products/search?"
+# Estas tiendas usan la misma plataforma (VTEX): nombre, dirección y prefijo para sus productos
+VTEX = {
+    "plazavea": ("Plaza Vea", "https://www.plazavea.com.pe", "pv"),
+    "promart": ("Promart", "https://www.promart.pe", "pm"),
+    "oechsle": ("Oechsle", "https://www.oechsle.pe", "oe"),
+    "coolbox": ("Coolbox", "https://www.coolbox.pe", "cb"),
+}
 CATEGORIA_AIRES = "https://www.falabella.com.pe/falabella-pe/category/cat6370580/Aire-Acondicionado?"
 PAGINAS_CATEGORIA_AIRES = 12
 AGENTE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) price-watcher"
@@ -76,7 +85,7 @@ def leer_listado(url):
     return [p for p in map(leer_producto, resultados) if p]
 
 
-def leer_producto_plazavea(r):
+def leer_producto_vtex(r, prefijo):
     """Toma la oferta disponible más barata; los productos agotados se ignoran."""
     ofertas = []
     for item in r.get("items", []):
@@ -89,7 +98,7 @@ def leer_producto_plazavea(r):
         return None
     precio, lista, vendedor, foto = min(ofertas)
     return {
-        "id": "pv:" + str(r["productId"]),
+        "id": f"{prefijo}:{r['productId']}",
         "nombre": r.get("productName", ""),
         "url": r.get("link", ""),
         "vendedor": vendedor,
@@ -100,14 +109,17 @@ def leer_producto_plazavea(r):
     }
 
 
-def leer_pagina_plazavea(busqueda, pagina):
+def leer_pagina_vtex(base, prefijo, busqueda, pagina):
     desde = (pagina - 1) * 50
     consulta = urllib.parse.urlencode(
         {"ft": busqueda, "_from": desde, "_to": desde + 49}, quote_via=urllib.parse.quote)
-    return [p for p in map(leer_producto_plazavea, json.loads(pedir(PLAZAVEA + consulta))) if p]
+    datos = json.loads(pedir(f"{base}/api/catalog_system/pub/products/search?{consulta}"))
+    return [p for p in (leer_producto_vtex(r, prefijo) for r in datos) if p]
 
 
-TIENDAS = {"falabella": ("Falabella", leer_pagina), "plazavea": ("Plaza Vea", leer_pagina_plazavea)}
+TIENDAS = {"falabella": ("Falabella", leer_pagina)}
+TIENDAS.update({clave: (nombre, functools.partial(leer_pagina_vtex, base, prefijo))
+                for clave, (nombre, base, prefijo) in VTEX.items()})
 
 
 BUSQUEDAS_AIRES = [
@@ -259,43 +271,48 @@ def mensaje(p, error, motivo):
             f"<a href=\"{html.escape(p['url'])}\">Ver en la tienda</a>")
 
 
+def leer_tienda(clave, cfg):
+    tienda, leer = TIENDAS[clave]
+    consultas = []
+    for busqueda in dict.fromkeys(cfg["busquedas"] + BUSQUEDAS_AIRES):
+        solo_aires = busqueda.startswith("aire acondicionado")
+        for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
+            consultas.append((f"'{busqueda}' página {pagina}", functools.partial(leer, busqueda, pagina), solo_aires))
+    if clave == "falabella":
+        # la búsqueda de Falabella muestra muy pocos aires; su categoría los trae todos
+        for pagina in range(1, PAGINAS_CATEGORIA_AIRES + 1):
+            url = CATEGORIA_AIRES + f"page={pagina}"
+            consultas.append((f"categoría de aires página {pagina}", functools.partial(leer_listado, url), True))
+
+    productos, fallos = {}, 0
+    for descripcion, consultar, solo_aires in consultas:
+        try:
+            for p in consultar():
+                if not solo_aires or es_equipo_aire(p):
+                    productos[p["id"]] = {**p, "tienda": tienda}
+        except Exception as e:
+            fallos += 1
+            print(f"Error en {tienda}, {descripcion}: {e}", file=sys.stderr)
+        time.sleep(cfg["segundos_entre_paginas"])
+    print(f"{tienda}: {len(productos)} productos leídos")
+    if not productos:
+        print(f"::warning::No se pudo leer nada de {tienda}")
+    return productos, fallos
+
+
 def vuelta(simular):
     cfg = json.loads((CARPETA / "config.json").read_text(encoding="utf-8"))
     estado = json.loads(ESTADO.read_text(encoding="utf-8")) if ESTADO.exists() else {}
     if not simular and not (os.environ.get("TELEGRAM_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")):
         sys.exit("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID")
 
+    # una tienda por hilo: se leen a la vez, pero cada una recibe las consultas de una en una
+    claves = cfg.get("tiendas", list(TIENDAS))
     productos, fallos = {}, 0
-    for clave in cfg.get("tiendas", list(TIENDAS)):
-        tienda, leer = TIENDAS[clave]
-        leidos = 0
-        for busqueda in dict.fromkeys(cfg["busquedas"] + BUSQUEDAS_AIRES):
-            for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
-                try:
-                    for p in leer(busqueda, pagina):
-                        if busqueda.startswith("aire acondicionado") and not es_equipo_aire(p):
-                            continue
-                        productos[p["id"]] = {**p, "tienda": tienda}
-                        leidos += 1
-                except Exception as e:
-                    fallos += 1
-                    print(f"Error en {tienda}, '{busqueda}' página {pagina}: {e}", file=sys.stderr)
-                time.sleep(cfg["segundos_entre_paginas"])
-        if clave == "falabella":
-            # la búsqueda de Falabella muestra muy pocos aires; su categoría los trae todos
-            for pagina in range(1, PAGINAS_CATEGORIA_AIRES + 1):
-                try:
-                    for p in leer_listado(CATEGORIA_AIRES + f"page={pagina}"):
-                        if es_equipo_aire(p):
-                            productos[p["id"]] = {**p, "tienda": tienda}
-                            leidos += 1
-                except Exception as e:
-                    fallos += 1
-                    print(f"Error en {tienda}, categoría de aires página {pagina}: {e}", file=sys.stderr)
-                time.sleep(cfg["segundos_entre_paginas"])
-        print(f"{tienda}: {leidos} resultados leídos")
-        if not leidos:
-            print(f"::warning::No se pudo leer nada de {tienda}")
+    with ThreadPoolExecutor(len(claves)) as hilos:
+        for encontrados, errores in hilos.map(lambda clave: leer_tienda(clave, cfg), claves):
+            productos.update(encontrados)
+            fallos += errores
     if not productos:
         sys.exit("No se pudo leer ningún producto")
 
