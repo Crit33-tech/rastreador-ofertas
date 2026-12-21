@@ -1,4 +1,4 @@
-"""Rastreador de ofertas y posibles errores de precio en Falabella Perú.
+"""Rastreador de ofertas y posibles errores de precio en Falabella y Plaza Vea (Perú).
 
 Uso:
   python tracker.py             una vuelta y avisa por Telegram
@@ -20,6 +20,7 @@ from pathlib import Path
 CARPETA = Path(__file__).parent
 ESTADO = CARPETA / "estado.json"
 BUSCAR = "https://www.falabella.com.pe/falabella-pe/search?"
+PLAZAVEA = "https://www.plazavea.com.pe/api/catalog_system/pub/products/search?"
 AGENTE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) price-watcher"
 
 
@@ -64,6 +65,38 @@ def leer_pagina(busqueda, pagina):
         raise ValueError("la página no trae los datos de productos (¿cambió o bloqueó el acceso?)")
     resultados = json.loads(m.group(1))["props"]["pageProps"].get("results", [])
     return [p for p in map(leer_producto, resultados) if p]
+
+
+def leer_producto_plazavea(r):
+    """Toma la oferta disponible más barata; los productos agotados se ignoran."""
+    ofertas = []
+    for item in r.get("items", []):
+        for vendedor in item.get("sellers", []):
+            o = vendedor.get("commertialOffer", {})
+            if o.get("AvailableQuantity", 0) > 0 and o.get("Price", 0) > 0:
+                ofertas.append((o["Price"], o.get("ListPrice") or 0, vendedor.get("sellerName", "")))
+    if not ofertas:
+        return None
+    precio, lista, vendedor = min(ofertas)
+    return {
+        "id": "pv:" + str(r["productId"]),
+        "nombre": r.get("productName", ""),
+        "url": r.get("link", ""),
+        "vendedor": vendedor,
+        "precio": precio,
+        "tarjeta": None,
+        "normal": lista if lista > precio else None,
+    }
+
+
+def leer_pagina_plazavea(busqueda, pagina):
+    desde = (pagina - 1) * 50
+    consulta = urllib.parse.urlencode(
+        {"ft": busqueda, "_from": desde, "_to": desde + 49}, quote_via=urllib.parse.quote)
+    return [p for p in map(leer_producto_plazavea, json.loads(pedir(PLAZAVEA + consulta))) if p]
+
+
+TIENDAS = {"falabella": ("Falabella", leer_pagina), "plazavea": ("Plaza Vea", leer_pagina_plazavea)}
 
 
 def evaluar(p, previo, cfg):
@@ -124,7 +157,7 @@ def enviar(texto):
 def mensaje(p, error, motivo):
     titulo = "🚨 POSIBLE ERROR DE PRECIO" if error else "🔥 OFERTA"
     return (f"<b>{titulo}</b>\n{html.escape(p['nombre'])}\n{motivo}\n"
-            f"Vende: {html.escape(p['vendedor'])}\n{html.escape(p['url'])}")
+            f"Tienda: {p['tienda']} | Vende: {html.escape(p['vendedor'])}\n{html.escape(p['url'])}")
 
 
 def vuelta(simular):
@@ -134,15 +167,22 @@ def vuelta(simular):
         sys.exit("Faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID")
 
     productos, fallos = {}, 0
-    for busqueda in cfg["busquedas"]:
-        for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
-            try:
-                for p in leer_pagina(busqueda, pagina):
-                    productos[p["id"]] = p
-            except Exception as e:
-                fallos += 1
-                print(f"Error en '{busqueda}' página {pagina}: {e}", file=sys.stderr)
-            time.sleep(cfg["segundos_entre_paginas"])
+    for clave in cfg.get("tiendas", list(TIENDAS)):
+        tienda, leer = TIENDAS[clave]
+        leidos = 0
+        for busqueda in cfg["busquedas"]:
+            for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
+                try:
+                    for p in leer(busqueda, pagina):
+                        productos[p["id"]] = {**p, "tienda": tienda}
+                        leidos += 1
+                except Exception as e:
+                    fallos += 1
+                    print(f"Error en {tienda}, '{busqueda}' página {pagina}: {e}", file=sys.stderr)
+                time.sleep(cfg["segundos_entre_paginas"])
+        print(f"{tienda}: {leidos} resultados leídos")
+        if not leidos:
+            print(f"::warning::No se pudo leer nada de {tienda}")
     if not productos:
         sys.exit("No se pudo leer ningún producto")
 
