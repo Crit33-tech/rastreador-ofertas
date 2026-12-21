@@ -1,5 +1,5 @@
 """Rastreador de ofertas y posibles errores de precio en tiendas de Perú:
-Falabella, Plaza Vea, Promart, Oechsle y Coolbox.
+Falabella, Plaza Vea, Promart, Oechsle, Coolbox y Shopstar.
 
 Uso:
   python tracker.py             una vuelta y avisa por Telegram
@@ -31,6 +31,7 @@ VTEX = {
     "promart": ("Promart", "https://www.promart.pe", "pm"),
     "oechsle": ("Oechsle", "https://www.oechsle.pe", "oe"),
     "coolbox": ("Coolbox", "https://www.coolbox.pe", "cb"),
+    "shopstar": ("Shopstar", "https://shopstar.pe", "ss"),
 }
 CATEGORIA_AIRES = "https://www.falabella.com.pe/falabella-pe/category/cat6370580/Aire-Acondicionado?"
 PAGINAS_CATEGORIA_AIRES = 12
