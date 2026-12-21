@@ -11,8 +11,10 @@ import html
 import json
 import os
 import re
+import statistics
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -21,6 +23,8 @@ CARPETA = Path(__file__).parent
 ESTADO = CARPETA / "estado.json"
 BUSCAR = "https://www.falabella.com.pe/falabella-pe/search?"
 PLAZAVEA = "https://www.plazavea.com.pe/api/catalog_system/pub/products/search?"
+CATEGORIA_AIRES = "https://www.falabella.com.pe/falabella-pe/category/cat6370580/Aire-Acondicionado?"
+PAGINAS_CATEGORIA_AIRES = 12
 AGENTE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) price-watcher"
 
 
@@ -59,7 +63,11 @@ def leer_producto(r):
 
 
 def leer_pagina(busqueda, pagina):
-    cuerpo = pedir(BUSCAR + urllib.parse.urlencode({"Ntt": busqueda, "page": pagina}))
+    return leer_listado(BUSCAR + urllib.parse.urlencode({"Ntt": busqueda, "page": pagina}))
+
+
+def leer_listado(url):
+    cuerpo = pedir(url)
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', cuerpo, re.S)
     if not m:
         raise ValueError("la página no trae los datos de productos (¿cambió o bloqueó el acceso?)")
@@ -99,6 +107,78 @@ def leer_pagina_plazavea(busqueda, pagina):
 TIENDAS = {"falabella": ("Falabella", leer_pagina), "plazavea": ("Plaza Vea", leer_pagina_plazavea)}
 
 
+BUSQUEDAS_AIRES = [
+    "aire acondicionado split", "aire acondicionado portatil", "aire acondicionado de ventana",
+    "aire acondicionado multisplit", "aire acondicionado cassette", "aire acondicionado piso techo",
+]
+ACCESORIOS = (r"\b(control(es)?|soporte|funda|cubierta|forro|kit|instalacion|mantenimiento|limpiador|limpieza|"
+              r"filtro|manguera|tubo|tuberia|cobre|protector|base|deflector|cooler|enfriador|climatizador|ventilador|"
+              r"bomba|sellador|adaptador|capacitor|sensor)\b")
+
+
+def simple(texto):
+    return unicodedata.normalize("NFD", texto.lower()).encode("ascii", "ignore").decode()
+
+
+def es_accesorio(nombre):
+    """Es accesorio si la palabra que lo delata aparece antes de decir que es un aire acondicionado."""
+    n = simple(nombre)
+    if re.search(r"\bpara (el |tu )?(aire|split)", n):
+        return True
+    equipo = re.search(r"aire acondicionado|split|btu", n)
+    return bool(re.search(ACCESORIOS, n[: equipo.start()] if equipo else n))
+
+
+def es_equipo_aire(p):
+    """Solo equipos: fuera accesorios, mini enfriadores, purificadores y deshumidificadores."""
+    n = simple(p["nombre"])
+    if es_accesorio(p["nombre"]) or not re.search(r"aire acondicionado|split|btu", n):
+        return False
+    if re.search(r"\bmini\b|para auto|calentador|purificador|deshum", n):
+        return False
+    return "btu" in n or max(p["precio"] or 0, p["tarjeta"] or 0) >= 700
+
+
+def grupo_aire(nombre):
+    """(tipo, BTU, inverter) para comparar equipos parecidos, o None si no se puede saber."""
+    n = simple(nombre)
+    if es_accesorio(nombre) or not re.search(r"aire acondicionado|split", n):
+        return None
+    m = re.search(r"(\d{1,2}[.,\s]?\d{3}|\d{1,2}\s?k)\s*btu", n) or re.search(r"btu\s*(\d{1,2}[.,]?\d{3})", n)
+    if not m:
+        return None
+    btu = int(re.sub(r"\D", "", m.group(1)))
+    if "k" in m.group(1):
+        btu *= 1000
+    for tipo, patron in (("portátil", "portatil"), ("de ventana", "ventana"), ("multisplit", "multi"),
+                         ("cassette", "cass?ette"), ("piso-techo", "piso.{0,3}techo"), ("split", "split")):
+        if re.search(patron, n):
+            return tipo, btu, "inverter" in n
+    return None
+
+
+def comparar_aires(productos, previos, cfg):
+    """Avisos de equipos que cuestan mucho menos que otros del mismo tipo y capacidad."""
+    grupos = {}
+    for p in productos.values():
+        grupo = grupo_aire(p["nombre"])
+        precio = min((v for v in (p["precio"], p["tarjeta"]) if v), default=None)
+        if grupo and precio and precio >= cfg["precio_minimo"]:
+            grupos.setdefault(grupo, []).append((p, precio))
+    avisos = {}
+    for (tipo, btu, inverter), lista in grupos.items():
+        if len(lista) < 4:
+            continue
+        habitual = statistics.median(precio for _, precio in lista)
+        for p, precio in lista:
+            avisado = (previos.get(p["id"]) or {}).get("comparado")
+            if precio <= habitual * cfg.get("error_aire_fraccion", 0.5) and (not avisado or precio < avisado * 0.8):
+                p["comparado"] = precio
+                nombre = f"{tipo}{' inverter' if inverter else ''} de {btu:,} BTU"
+                avisos[p["id"]] = (True, f"Cuesta S/ {precio:,.2f}; lo habitual en un {nombre} es S/ {habitual:,.2f}")
+    return avisos
+
+
 def evaluar(p, previo, cfg):
     """Devuelve (es_error, motivo) si el producto merece aviso, o None.
 
@@ -131,6 +211,8 @@ def actualizar(previo, p, hoy):
     for clave in ("precio", "tarjeta"):
         if p[clave] is not None:
             nuevo[clave] = min(p[clave], nuevo.get(clave) or p[clave])
+    if "comparado" in p:
+        nuevo["comparado"] = p["comparado"]
     nuevo["visto"] = hoy
     return nuevo
 
@@ -170,15 +252,29 @@ def vuelta(simular):
     for clave in cfg.get("tiendas", list(TIENDAS)):
         tienda, leer = TIENDAS[clave]
         leidos = 0
-        for busqueda in cfg["busquedas"]:
+        for busqueda in dict.fromkeys(cfg["busquedas"] + BUSQUEDAS_AIRES):
             for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
                 try:
                     for p in leer(busqueda, pagina):
+                        if busqueda.startswith("aire acondicionado") and not es_equipo_aire(p):
+                            continue
                         productos[p["id"]] = {**p, "tienda": tienda}
                         leidos += 1
                 except Exception as e:
                     fallos += 1
                     print(f"Error en {tienda}, '{busqueda}' página {pagina}: {e}", file=sys.stderr)
+                time.sleep(cfg["segundos_entre_paginas"])
+        if clave == "falabella":
+            # la búsqueda de Falabella muestra muy pocos aires; su categoría los trae todos
+            for pagina in range(1, PAGINAS_CATEGORIA_AIRES + 1):
+                try:
+                    for p in leer_listado(CATEGORIA_AIRES + f"page={pagina}"):
+                        if es_equipo_aire(p):
+                            productos[p["id"]] = {**p, "tienda": tienda}
+                            leidos += 1
+                except Exception as e:
+                    fallos += 1
+                    print(f"Error en {tienda}, categoría de aires página {pagina}: {e}", file=sys.stderr)
                 time.sleep(cfg["segundos_entre_paginas"])
         print(f"{tienda}: {leidos} resultados leídos")
         if not leidos:
@@ -187,8 +283,9 @@ def vuelta(simular):
         sys.exit("No se pudo leer ningún producto")
 
     avisos = []
+    aires = comparar_aires(productos, estado, cfg)
     for pid, p in productos.items():
-        resultado = evaluar(p, estado.get(pid), cfg)
+        resultado = aires.get(pid) or evaluar(p, estado.get(pid), cfg)
         if resultado:
             avisos.append((p, *resultado))
     avisos.sort(key=lambda a: not a[1])  # primero los posibles errores
