@@ -59,6 +59,7 @@ def leer_producto(r):
         "precio": min(general) if general else None,
         "tarjeta": min(tarjeta) if tarjeta else None,
         "normal": max(normal) if normal else None,
+        "foto": next(iter(r.get("mediaUrls") or []), None),
     }
 
 
@@ -82,10 +83,11 @@ def leer_producto_plazavea(r):
         for vendedor in item.get("sellers", []):
             o = vendedor.get("commertialOffer", {})
             if o.get("AvailableQuantity", 0) > 0 and o.get("Price", 0) > 0:
-                ofertas.append((o["Price"], o.get("ListPrice") or 0, vendedor.get("sellerName", "")))
+                foto = next((i.get("imageUrl") for i in item.get("images", [])), None)
+                ofertas.append((o["Price"], o.get("ListPrice") or 0, vendedor.get("sellerName", ""), foto or ""))
     if not ofertas:
         return None
-    precio, lista, vendedor = min(ofertas)
+    precio, lista, vendedor, foto = min(ofertas)
     return {
         "id": "pv:" + str(r["productId"]),
         "nombre": r.get("productName", ""),
@@ -94,6 +96,7 @@ def leer_producto_plazavea(r):
         "precio": precio,
         "tarjeta": None,
         "normal": lista if lista > precio else None,
+        "foto": foto or None,
     }
 
 
@@ -229,17 +232,31 @@ def telegram(metodo, **datos):
         raise RuntimeError(f"Telegram respondió {e.code}") from None
 
 
-def enviar(texto):
+def enviar(texto, foto=None):
     chat = os.environ.get("TELEGRAM_CHAT_ID")
     if not chat:
         sys.exit("Falta la variable TELEGRAM_CHAT_ID")
+    if foto:
+        try:
+            telegram("sendPhoto", chat_id=chat, photo=foto, caption=texto, parse_mode="HTML")
+            return
+        except RuntimeError as e:
+            # si Telegram no acepta la imagen, el aviso sale igual como texto
+            print(f"Sin foto: {e}", file=sys.stderr)
     telegram("sendMessage", chat_id=chat, text=texto, parse_mode="HTML")
 
 
 def mensaje(p, error, motivo):
     titulo = "🚨 POSIBLE ERROR DE PRECIO" if error else "🔥 OFERTA"
-    return (f"<b>{titulo}</b>\n{html.escape(p['nombre'])}\n{motivo}\n"
-            f"Tienda: {p['tienda']} | Vende: {html.escape(p['vendedor'])}\n{html.escape(p['url'])}")
+    actual = min(v for v in (p["precio"], p["tarjeta"]) if v)
+    linea = f"💰 <b>S/ {actual:,.2f}</b>"
+    if actual == p["tarjeta"] and actual != p["precio"]:
+        linea += " con tarjeta CMR"
+    if p["normal"] and p["normal"] > actual:
+        linea += f"  (-{(1 - actual / p['normal']) * 100:.0f}%)\n<s>S/ {p['normal']:,.2f}</s>"
+    return (f"<b>{titulo}</b>\n{html.escape(p['nombre'])}\n{linea}\n\n{motivo}\n"
+            f"Tienda: {p['tienda']} | Vende: {html.escape(p['vendedor'])}\n"
+            f"<a href=\"{html.escape(p['url'])}\">Ver en la tienda</a>")
 
 
 def vuelta(simular):
@@ -297,7 +314,7 @@ def vuelta(simular):
             print("\n" + mensaje(p, error, motivo))
         else:
             try:
-                enviar(mensaje(p, error, motivo))
+                enviar(mensaje(p, error, motivo), p.get("foto"))
                 time.sleep(1.2)
             except Exception as e:
                 print(f"No se pudo avisar: {e}", file=sys.stderr)
