@@ -1,0 +1,14 @@
+{
+  "busquedas": [
+    "laptop", "celular", "televisor", "tablet", "consola", "monitor", "audifonos", "smartwatch",
+    "refrigeradora", "lavadora", "cocina", "microondas", "freidora de aire", "aspiradora", "aire acondicionado"
+  ],
+  "paginas_por_busqueda": 2,
+  "segundos_entre_paginas": 1.5,
+  "avisar_bajada_pct": 20,
+  "avisar_descuento_nuevo_pct": 60,
+  "error_bajada_pct": 50,
+  "error_descuento_pct": 80,
+  "precio_minimo": 50,
+  "max_avisos_por_vuelta": 15
+}
