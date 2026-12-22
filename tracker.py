@@ -38,8 +38,11 @@ PAGINAS_CATEGORIA_AIRES = 12
 AGENTE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) price-watcher"
 
 
-def pedir(url, datos=None):
-    req = urllib.request.Request(url, data=datos, headers={"User-Agent": AGENTE, "Accept-Language": "es-PE"})
+def pedir(url, datos=None, tipo=None):
+    cabeceras = {"User-Agent": AGENTE, "Accept-Language": "es-PE"}
+    if tipo:
+        cabeceras["Content-Type"] = tipo
+    req = urllib.request.Request(url, data=datos, headers=cabeceras)
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read().decode("utf-8", "replace")
 
@@ -94,10 +97,11 @@ def leer_producto_vtex(r, prefijo):
             o = vendedor.get("commertialOffer", {})
             if o.get("AvailableQuantity", 0) > 0 and o.get("Price", 0) > 0:
                 foto = next((i.get("imageUrl") for i in item.get("images", [])), None)
-                ofertas.append((o["Price"], o.get("ListPrice") or 0, vendedor.get("sellerName", ""), foto or ""))
+                ofertas.append((o["Price"], o.get("ListPrice") or 0, vendedor.get("sellerName", ""), foto or "",
+                                str(item.get("itemId", "")), str(vendedor.get("sellerId", ""))))
     if not ofertas:
         return None
-    precio, lista, vendedor, foto = min(ofertas)
+    precio, lista, vendedor, foto, sku, vendedor_id = min(ofertas)
     return {
         "id": f"{prefijo}:{r['productId']}",
         "nombre": r.get("productName", ""),
@@ -107,6 +111,8 @@ def leer_producto_vtex(r, prefijo):
         "tarjeta": None,
         "normal": lista if lista > precio else None,
         "foto": foto or None,
+        "sku": sku,
+        "vendedor_id": vendedor_id,
     }
 
 
@@ -195,12 +201,42 @@ def comparar_aires(productos, previos, cfg):
     return avisos
 
 
+def stock_falabella(cuerpo, sku):
+    """Lee la ficha del producto: True si se puede comprar."""
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', cuerpo, re.S)
+    if not m:
+        raise ValueError("la ficha no trae datos de stock")
+    datos = json.loads(m.group(1))["props"]["pageProps"]["productData"]
+    if datos.get("isOutOfStock"):
+        return False
+    variantes = datos.get("variants", [])
+    propias = [v for v in variantes if str(v.get("id")) == sku] or variantes
+    return any(v.get("isPurchaseable") for v in propias)
+
+
+def hay_stock(p, cfg):
+    """True si se puede comprar, False si está agotado y None si la tienda no permite comprobarlo."""
+    if p["tienda"] == "Falabella":
+        return stock_falabella(pedir(p["url"]), p["id"])
+    prefijo = p["id"].split(":")[0]
+    if prefijo == "ss":
+        return None  # el robots.txt de Shopstar no permite consultar su carrito, y su catálogo no es fiable
+    base = next(b for _, b, pre in VTEX.values() if pre == prefijo)
+    pedido = {"items": [{"id": p["sku"], "quantity": 1, "seller": p["vendedor_id"]}],
+              "country": "PER", "postalCode": cfg.get("codigo_postal", "150101")}
+    r = json.loads(pedir(f"{base}/api/checkout/pub/orderForms/simulation",
+                         json.dumps(pedido).encode(), "application/json"))
+    return bool(r.get("items")) and r["items"][0].get("availability") == "available"
+
+
 def evaluar(p, previo, cfg):
     """Devuelve (es_error, motivo) si el producto merece aviso, o None.
 
     previo guarda el precio más bajo visto antes; así una oferta que se va y vuelve no avisa otra vez.
     """
     mejores = []
+    if previo and not (previo.get("precio") or previo.get("tarjeta")):
+        previo = None
     for clave, etiqueta in (("precio", "precio"), ("tarjeta", "precio con tarjeta CMR")):
         actual = p[clave]
         if actual is None or actual < cfg["precio_minimo"]:
@@ -229,6 +265,7 @@ def actualizar(previo, p, hoy):
             nuevo[clave] = min(p[clave], nuevo.get(clave) or p[clave])
     if "comparado" in p:
         nuevo["comparado"] = p["comparado"]
+    nuevo.pop("agotado", None)
     nuevo["visto"] = hoy
     return nuevo
 
@@ -326,8 +363,29 @@ def vuelta(simular):
     avisos.sort(key=lambda a: not a[1])  # primero los posibles errores
 
     # Lo que no quepa en esta vuelta o falle al enviarse no se guarda, así se reintenta en la siguiente.
+    # Lo agotado se anota y se vuelve a comprobar al día siguiente.
+    hoy = datetime.date.today()
     pendientes = {p["id"] for p, _, _ in avisos}
-    for p, error, motivo in avisos[: cfg["max_avisos_por_vuelta"]]:
+    enviados = revisados = agotados = 0
+    for p, error, motivo in avisos:
+        if enviados >= cfg["max_avisos_por_vuelta"] or revisados >= cfg.get("max_revisiones_stock", 60):
+            break
+        if (estado.get(p["id"]) or {}).get("agotado") == hoy.isoformat():
+            continue
+        revisados += 1
+        try:
+            stock = hay_stock(p, cfg)
+        except Exception as e:
+            print(f"No se pudo comprobar el stock de {p['url']}: {e}", file=sys.stderr)
+            continue
+        finally:
+            time.sleep(0.5)
+        if stock is False:
+            agotados += 1
+            estado[p["id"]] = {**estado.get(p["id"], {}), "agotado": hoy.isoformat(), "visto": hoy.isoformat()}
+            continue
+        if stock is None:
+            motivo += "\n⚠️ Stock sin comprobar"
         if simular:
             print("\n" + mensaje(p, error, motivo))
         else:
@@ -337,9 +395,10 @@ def vuelta(simular):
             except Exception as e:
                 print(f"No se pudo avisar: {e}", file=sys.stderr)
                 continue
+        enviados += 1
         pendientes.discard(p["id"])
+    print(f"\nAvisos enviados: {enviados} | descartados por falta de stock: {agotados}")
 
-    hoy = datetime.date.today()
     for pid, p in productos.items():
         if pid not in pendientes:
             estado[pid] = actualizar(estado.get(pid), p, hoy.isoformat())
