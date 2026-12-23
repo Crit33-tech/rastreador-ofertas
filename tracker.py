@@ -1,5 +1,5 @@
 """Rastreador de ofertas y posibles errores de precio en tiendas de Perú:
-Falabella, Plaza Vea, Promart, Oechsle, Coolbox y Shopstar.
+Falabella, Plaza Vea, Promart, Oechsle, Coolbox, Shopstar y La Curacao.
 
 Uso:
   python tracker.py             una vuelta y avisa por Telegram
@@ -127,6 +127,86 @@ def leer_pagina_vtex(base, prefijo, busqueda, pagina):
 TIENDAS = {"falabella": ("Falabella", leer_pagina)}
 TIENDAS.update({clave: (nombre, functools.partial(leer_pagina_vtex, base, prefijo))
                 for clave, (nombre, base, prefijo) in VTEX.items()})
+TIENDAS["curacao"] = ("La Curacao", None)  # su robots.txt no permite el buscador: se leen sus categorías
+
+CURACAO = "https://www.lacuracao.pe/"
+CATEGORIAS_CURACAO = (
+    "tecnologia/televisores", "tecnologia/computacion/laptops", "tecnologia/celulares/celulares-y-smartphones",
+    "tecnologia/computacion/tablets-y-tabletas-graficas", "tecnologia/computacion/monitores-y-proyectores",
+    "tecnologia/videojuegos/consolas", "tecnologia/audifonos", "tecnologia/celulares/smartwatch",
+    "electrohogar/refrigeracion/refrigeradoras", "electrohogar/lavado/lavadoras",
+    "electrohogar/cocina/cocinas-de-pie", "electrohogar/cocina/microondas",
+    "electrohogar/limpieza/aspiradoras", "electrohogar/climatizacion/aires-acondicionados",
+)
+
+
+def leer_listado_curacao(cuerpo):
+    """Productos de una página de categoría. El precio y el tachado vienen en data-price-amount."""
+    productos = []
+    for bloque in re.split(r'<li[^>]*class="item product product-item\b', cuerpo)[1:]:
+        enlace = re.search(r'class="product-item-link"\s+href="([^"]+)"[^>]*>(.*?)</a>', bloque, re.S)
+        ident = re.search(r'data-price-box="product-id-(\d+)"', bloque)
+        precios = {tipo: float(valor) for valor, tipo in
+                   re.findall(r'data-price-amount="([\d.]+)"\s+data-price-type="(\w+)"', bloque)}
+        precio = precios.get("finalPrice")
+        if not (enlace and ident and precio):
+            continue
+        marca = re.search(r'class="brand-name">([^<]*)<', bloque)
+        vendedor = re.search(r'class="label-sold-by">\s*<span>[^<]*</span>\s*<span>([^<]*)<', bloque)
+        foto = re.search(r'class="product-image-photo"\s+src="([^"]+)"', bloque)
+        nombre = html.unescape(enlace.group(2)).strip()
+        marca = html.unescape(marca.group(1)).strip() if marca else ""
+        if marca and marca.lower() not in nombre.lower():
+            nombre = f"{marca} {nombre}"
+        lista = precios.get("oldPrice")
+        productos.append({
+            "id": f"cu:{ident.group(1)}",
+            "nombre": nombre,
+            "url": html.unescape(enlace.group(1)),
+            "vendedor": html.unescape(vendedor.group(1)).strip() if vendedor else "",
+            "precio": precio,
+            "tarjeta": None,
+            "normal": lista if lista and lista > precio else None,
+            "foto": html.unescape(foto.group(1)) if foto else None,
+        })
+    return productos
+
+
+def paginas_curacao(total, cuantas, turno):
+    """La página 1 y unas cuantas más que van rotando, para recorrer toda la categoría sin pedirla entera."""
+    resto = list(range(2, total + 1))
+    if len(resto) <= cuantas:
+        return resto
+    return [resto[(turno * cuantas + i) % len(resto)] for i in range(cuantas)]
+
+
+def leer_curacao(cfg):
+    productos, fallos = {}, 0
+    turno = int(time.time() // 300)
+    for categoria in CATEGORIAS_CURACAO:
+        solo_aires = categoria.endswith("aires-acondicionados")
+        pendientes, total = [1], 1
+        while pendientes:
+            pagina = pendientes.pop(0)
+            url = f"{CURACAO}{categoria}.html" + (f"?p={pagina}" if pagina > 1 else "")
+            try:
+                cuerpo = pedir(url)
+                encontrados = leer_listado_curacao(cuerpo)
+                if not encontrados:
+                    raise ValueError("la página no trae productos (¿cambió o bloqueó el acceso?)")
+                for p in encontrados:
+                    if not solo_aires or es_equipo_aire(p):
+                        productos[p["id"]] = {**p, "tienda": "La Curacao"}
+                if pagina == 1:
+                    cifras = [int(n) for n in re.findall(r'class="toolbar-number">(\d+)<', cuerpo)[:3]]
+                    if len(cifras) == 3:  # "1-24 de 1069"
+                        total = -(-cifras[2] // len(encontrados))
+                        pendientes += paginas_curacao(total, cfg.get("paginas_rotativas_curacao", 2), turno)
+            except Exception as e:
+                fallos += 1
+                print(f"Error en La Curacao, {categoria} página {pagina}: {e}", file=sys.stderr)
+            time.sleep(cfg["segundos_entre_paginas"])
+    return productos, fallos
 
 
 BUSQUEDAS_AIRES = [
@@ -218,6 +298,11 @@ def hay_stock(p, cfg):
     """True si se puede comprar, False si está agotado y None si la tienda no permite comprobarlo."""
     if p["tienda"] == "Falabella":
         return stock_falabella(pedir(p["url"]), p["id"])
+    if p["tienda"] == "La Curacao":
+        m = re.search(r'"availability":\s*"https:\\?/\\?/schema\.org\\?/(\w+)"', pedir(p["url"]))
+        if not m:
+            raise ValueError("la ficha no trae datos de stock")
+        return m.group(1) == "InStock"
     prefijo = p["id"].split(":")[0]
     if prefijo == "ss":
         return None  # el robots.txt de Shopstar no permite consultar su carrito, y su catálogo no es fiable
@@ -311,6 +396,12 @@ def mensaje(p, error, motivo):
 
 def leer_tienda(clave, cfg):
     tienda, leer = TIENDAS[clave]
+    if clave == "curacao":
+        productos, fallos = leer_curacao(cfg)
+        print(f"{tienda}: {len(productos)} productos leídos")
+        if not productos:
+            print(f"::warning::No se pudo leer nada de {tienda}")
+        return productos, fallos
     consultas = []
     for busqueda in dict.fromkeys(cfg["busquedas"] + BUSQUEDAS_AIRES):
         solo_aires = busqueda.startswith("aire acondicionado")
