@@ -1,5 +1,5 @@
 """Rastreador de ofertas y posibles errores de precio en tiendas de Perú:
-Falabella, Plaza Vea, Promart, Oechsle, Coolbox, Shopstar y La Curacao.
+Falabella, Plaza Vea, Promart, Oechsle, Coolbox, Shopstar, Claro, Metro y Tottus.
 
 Uso:
   python tracker.py             una vuelta y avisa por Telegram
@@ -9,6 +9,7 @@ Uso:
 """
 import datetime
 import functools
+import gzip
 import html
 import json
 import os
@@ -32,9 +33,11 @@ VTEX = {
     "oechsle": ("Oechsle", "https://www.oechsle.pe", "oe"),
     "coolbox": ("Coolbox", "https://www.coolbox.pe", "cb"),
     "shopstar": ("Shopstar", "https://shopstar.pe", "ss"),
+    "metro": ("Metro", "https://www.metro.pe", "mt"),
 }
 CATEGORIA_AIRES = "https://www.falabella.com.pe/falabella-pe/category/cat6370580/Aire-Acondicionado?"
 PAGINAS_CATEGORIA_AIRES = 12
+TOTTUS = "https://tottus.falabella.com.pe/tottus-pe/search?"  # misma plataforma que Falabella
 AGENTE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) price-watcher"
 
 
@@ -44,7 +47,10 @@ def pedir(url, datos=None, tipo=None):
         cabeceras["Content-Type"] = tipo
     req = urllib.request.Request(url, data=datos, headers=cabeceras)
     with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8", "replace")
+        cuerpo = r.read()
+    if cuerpo[:2] == b"\x1f\x8b":  # algunas tiendas envían la página comprimida
+        cuerpo = gzip.decompress(cuerpo)
+    return cuerpo.decode("utf-8", "replace")
 
 
 def numero(texto):
@@ -78,6 +84,14 @@ def leer_producto(r):
 
 def leer_pagina(busqueda, pagina):
     return leer_listado(BUSCAR + urllib.parse.urlencode({"Ntt": busqueda, "page": pagina}))
+
+
+def leer_pagina_tottus(busqueda, pagina):
+    if pagina > 1:
+        return []  # su buscador redirige a una categoría y repite la primera página
+    productos = leer_listado(TOTTUS + urllib.parse.urlencode({"Ntt": busqueda}))
+    # solo lo que vende Tottus: el resto son productos de Falabella que ya se leen allí
+    return [{**p, "id": f"tt:{p['id']}"} for p in productos if p["vendedor"].strip().lower() == "tottus"]
 
 
 def leer_listado(url):
@@ -127,84 +141,98 @@ def leer_pagina_vtex(base, prefijo, busqueda, pagina):
 TIENDAS = {"falabella": ("Falabella", leer_pagina)}
 TIENDAS.update({clave: (nombre, functools.partial(leer_pagina_vtex, base, prefijo))
                 for clave, (nombre, base, prefijo) in VTEX.items()})
-TIENDAS["curacao"] = ("La Curacao", None)  # su robots.txt no permite el buscador: se leen sus categorías
+# Claro no permite consultar su buscador: se leen sus páginas de categoría
+TIENDAS["claro"] = ("Claro", None)
+TIENDAS["tottus"] = ("Tottus", leer_pagina_tottus)
 
-CURACAO = "https://www.lacuracao.pe/"
-CATEGORIAS_CURACAO = (
-    "tecnologia/televisores", "tecnologia/computacion/laptops", "tecnologia/celulares/celulares-y-smartphones",
-    "tecnologia/computacion/tablets-y-tabletas-graficas", "tecnologia/computacion/monitores-y-proyectores",
-    "tecnologia/videojuegos/consolas", "tecnologia/audifonos", "tecnologia/celulares/smartwatch",
-    "electrohogar/refrigeracion/refrigeradoras", "electrohogar/lavado/lavadoras",
-    "electrohogar/cocina/cocinas-de-pie", "electrohogar/cocina/microondas",
-    "electrohogar/limpieza/aspiradoras", "electrohogar/climatizacion/aires-acondicionados",
+# Los celulares de Claro van atados a un plan, así que su precio no se puede comparar: se leen los demás equipos
+CLARO = "https://tienda.claro.com.pe/"
+CATEGORIAS_CLARO = (
+    "accesorios/audio", "accesorios/smartwatch", "accesorios/computo",
+    "accesorios/electrohogar/electrodomesticos", "accesorios/electrohogar/climatizacion", "accesorios/hogar/limpieza",
 )
 
 
-def leer_listado_curacao(cuerpo):
-    """Productos de una página de categoría. El precio y el tachado vienen en data-price-amount."""
+def leer_listado_claro(cuerpo):
+    """Devuelve (productos, total de páginas) de una categoría de la tienda Claro."""
+    estado = re.search(r'data-varname="__STATE__">\s*<script>(.*?)</script>', cuerpo, re.S)
+    estado = json.loads(estado.group(1)) if estado else {}
     productos = []
-    for bloque in re.split(r'<li[^>]*class="item product product-item\b', cuerpo)[1:]:
-        enlace = re.search(r'class="product-item-link"\s+href="([^"]+)"[^>]*>(.*?)</a>', bloque, re.S)
-        ident = re.search(r'data-price-box="product-id-(\d+)"', bloque)
-        precios = {tipo: float(valor) for valor, tipo in
-                   re.findall(r'data-price-amount="([\d.]+)"\s+data-price-type="(\w+)"', bloque)}
-        precio = precios.get("finalPrice")
-        if not (enlace and ident and precio):
+    for bloque in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', cuerpo, re.S):
+        datos = json.loads(bloque)
+        if datos.get("@type") != "ItemList":
             continue
-        marca = re.search(r'class="brand-name">([^<]*)<', bloque)
-        vendedor = re.search(r'class="label-sold-by">\s*<span>[^<]*</span>\s*<span>([^<]*)<', bloque)
-        foto = re.search(r'class="product-image-photo"\s+src="([^"]+)"', bloque)
-        nombre = html.unescape(enlace.group(2)).strip()
-        marca = html.unescape(marca.group(1)).strip() if marca else ""
-        if marca and marca.lower() not in nombre.lower():
-            nombre = f"{marca} {nombre}"
-        lista = precios.get("oldPrice")
-        productos.append({
-            "id": f"cu:{ident.group(1)}",
-            "nombre": nombre,
-            "url": html.unescape(enlace.group(1)),
-            "vendedor": html.unescape(vendedor.group(1)).strip() if vendedor else "",
-            "precio": precio,
-            "tarjeta": None,
-            "normal": lista if lista and lista > precio else None,
-            "foto": html.unescape(foto.group(1)) if foto else None,
-        })
-    return productos
+        for elemento in datos.get("itemListElement", []):
+            r = elemento.get("item")
+            if not r:
+                continue
+            ofertas = [o for o in r.get("offers", {}).get("offers", [])
+                       if o.get("availability", "").endswith("InStock") and o.get("price", 0) > 0]
+            if not ofertas:
+                continue
+            oferta = min(ofertas, key=lambda o: o["price"])
+            # el precio tachado solo viene en los datos internos de la página
+            inicio = f"$Product:sp-{r.get('mpn')}.items("
+            listas = [v.get("ListPrice") or 0 for k, v in estado.items()
+                      if k.startswith(inicio) and k.endswith("commertialOffer") and v.get("Price") == oferta["price"]]
+            lista = max(listas, default=0)
+            marca = (r.get("brand") or {}).get("name", "")
+            nombre = html.unescape(r.get("name", ""))
+            if marca and marca.lower() not in nombre.lower():
+                nombre = f"{marca} {nombre}"
+            productos.append({
+                "id": f"cl:{r.get('mpn') or r['sku']}",
+                "nombre": nombre,
+                "url": r.get("@id", ""),
+                "vendedor": (oferta.get("seller") or {}).get("name", ""),
+                "precio": float(oferta["price"]),
+                "tarjeta": None,
+                "normal": float(lista) if lista > oferta["price"] else None,
+                "foto": r.get("image") or None,
+            })
+    cantidad = next((v["recordsFiltered"] for v in estado.values()
+                     if isinstance(v, dict) and "recordsFiltered" in v), 0)
+    return productos, max(1, -(-cantidad // 12))
 
 
-def paginas_curacao(total, cuantas, turno):
-    """La página 1 y unas cuantas más que van rotando, para recorrer toda la categoría sin pedirla entera."""
+POR_CATEGORIAS = {
+    "claro": (CATEGORIAS_CLARO, lambda c, n: CLARO + c + (f"?page={n}" if n > 1 else ""), leer_listado_claro),
+}
+
+
+def paginas_rotativas(total, cuantas, turno):
+    """Unas cuantas páginas después de la primera, que van rotando para recorrer toda la categoría."""
     resto = list(range(2, total + 1))
     if len(resto) <= cuantas:
         return resto
     return [resto[(turno * cuantas + i) % len(resto)] for i in range(cuantas)]
 
 
-def leer_curacao(cfg):
+def leer_categorias(clave, cfg):
+    tienda = TIENDAS[clave][0]
+    categorias, direccion, leer = POR_CATEGORIAS[clave]
     productos, fallos = {}, 0
     turno = int(time.time() // 300)
-    for categoria in CATEGORIAS_CURACAO:
-        solo_aires = categoria.endswith("aires-acondicionados")
-        pendientes, total = [1], 1
+    for categoria in categorias:
+        pendientes = [1]
         while pendientes:
             pagina = pendientes.pop(0)
-            url = f"{CURACAO}{categoria}.html" + (f"?p={pagina}" if pagina > 1 else "")
             try:
-                cuerpo = pedir(url)
-                encontrados = leer_listado_curacao(cuerpo)
-                if not encontrados:
-                    raise ValueError("la página no trae productos (¿cambió o bloqueó el acceso?)")
-                for p in encontrados:
-                    if not solo_aires or es_equipo_aire(p):
-                        productos[p["id"]] = {**p, "tienda": "La Curacao"}
+                encontrados, total = leer(pedir(direccion(categoria, pagina)))
                 if pagina == 1:
-                    cifras = [int(n) for n in re.findall(r'class="toolbar-number">(\d+)<', cuerpo)[:3]]
-                    if len(cifras) == 3:  # "1-24 de 1069"
-                        total = -(-cifras[2] // len(encontrados))
-                        pendientes += paginas_curacao(total, cfg.get("paginas_rotativas_curacao", 2), turno)
+                    pendientes += paginas_rotativas(total, cfg.get("paginas_rotativas", 2), turno)
+                for p in encontrados:
+                    productos[p["id"]] = {**p, "tienda": tienda}
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403, 426, 428, 429):
+                    # la tienda está rechazando las consultas: no se insiste
+                    print(f"::warning::{tienda} rechazó la consulta (HTTP {e.code}); se deja para otra vuelta")
+                    return productos, fallos + 1
+                fallos += 1
+                print(f"Error en {tienda}, {categoria} página {pagina}: {e}", file=sys.stderr)
             except Exception as e:
                 fallos += 1
-                print(f"Error en La Curacao, {categoria} página {pagina}: {e}", file=sys.stderr)
+                print(f"Error en {tienda}, {categoria} página {pagina}: {e}", file=sys.stderr)
             time.sleep(cfg["segundos_entre_paginas"])
     return productos, fallos
 
@@ -296,13 +324,10 @@ def stock_falabella(cuerpo, sku):
 
 def hay_stock(p, cfg):
     """True si se puede comprar, False si está agotado y None si la tienda no permite comprobarlo."""
-    if p["tienda"] == "Falabella":
-        return stock_falabella(pedir(p["url"]), p["id"])
-    if p["tienda"] == "La Curacao":
-        m = re.search(r'"availability":\s*"https:\\?/\\?/schema\.org\\?/(\w+)"', pedir(p["url"]))
-        if not m:
-            raise ValueError("la ficha no trae datos de stock")
-        return m.group(1) == "InStock"
+    if p["tienda"] in ("Falabella", "Tottus"):
+        return stock_falabella(pedir(p["url"]), p["id"].split(":")[-1])
+    if p["tienda"] == "Claro":
+        return None  # su ficha no trae el stock y su robots.txt no permite consultar el carrito
     prefijo = p["id"].split(":")[0]
     if prefijo == "ss":
         return None  # el robots.txt de Shopstar no permite consultar su carrito, y su catálogo no es fiable
@@ -396,8 +421,8 @@ def mensaje(p, error, motivo):
 
 def leer_tienda(clave, cfg):
     tienda, leer = TIENDAS[clave]
-    if clave == "curacao":
-        productos, fallos = leer_curacao(cfg)
+    if clave in POR_CATEGORIAS:
+        productos, fallos = leer_categorias(clave, cfg)
         print(f"{tienda}: {len(productos)} productos leídos")
         if not productos:
             print(f"::warning::No se pudo leer nada de {tienda}")
