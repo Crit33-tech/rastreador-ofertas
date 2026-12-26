@@ -37,6 +37,9 @@ VTEX = {
 }
 CATEGORIA_AIRES = "https://www.falabella.com.pe/falabella-pe/category/cat6370580/Aire-Acondicionado?"
 PAGINAS_CATEGORIA_AIRES = 12
+CATEGORIA_PERFUMES = "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes?"  # solo Falabella
+# No se avisa de lo que contenga estas palabras (config.json puede cambiarlas con "excluir")
+EXCLUIR = ("generic", "aspirador")
 TOTTUS = "https://tottus.falabella.com.pe/tottus-pe/search?"  # misma plataforma que Falabella
 AGENTE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) price-watcher"
 
@@ -119,6 +122,7 @@ def leer_producto_vtex(r, prefijo):
     return {
         "id": f"{prefijo}:{r['productId']}",
         "nombre": r.get("productName", ""),
+        "marca": r.get("brand", ""),
         "url": r.get("link", ""),
         "vendedor": vendedor,
         "precio": precio,
@@ -248,6 +252,11 @@ ACCESORIOS = (r"\b(control(es)?|soporte|funda|cubierta|forro|kit|instalacion|man
 
 def simple(texto):
     return unicodedata.normalize("NFD", texto.lower()).encode("ascii", "ignore").decode()
+
+
+def excluido(texto, cfg):
+    t = simple(texto)
+    return any(simple(palabra) in t for palabra in cfg.get("excluir", EXCLUIR))
 
 
 def es_accesorio(nombre):
@@ -429,6 +438,8 @@ def leer_tienda(clave, cfg):
         return productos, fallos
     consultas = []
     for busqueda in dict.fromkeys(cfg["busquedas"] + BUSQUEDAS_AIRES):
+        if excluido(busqueda, cfg):
+            continue
         solo_aires = busqueda.startswith("aire acondicionado")
         for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
             consultas.append((f"'{busqueda}' página {pagina}", functools.partial(leer, busqueda, pagina), solo_aires))
@@ -437,6 +448,12 @@ def leer_tienda(clave, cfg):
         for pagina in range(1, PAGINAS_CATEGORIA_AIRES + 1):
             url = CATEGORIA_AIRES + f"page={pagina}"
             consultas.append((f"categoría de aires página {pagina}", functools.partial(leer_listado, url), True))
+        # hay miles de perfumes: la primera página y otras que van rotando
+        turno = int(time.time() // 300)
+        rotativas = paginas_rotativas(cfg.get("total_paginas_perfumes", 208), cfg.get("paginas_perfumes", 6), turno)
+        for pagina in [1] + rotativas:
+            url = CATEGORIA_PERFUMES + f"page={pagina}"
+            consultas.append((f"categoría de perfumes página {pagina}", functools.partial(leer_listado, url), False))
 
     productos, fallos = {}, 0
     for descripcion, consultar, solo_aires in consultas:
@@ -469,6 +486,7 @@ def vuelta(simular):
             fallos += errores
     if not productos:
         sys.exit("No se pudo leer ningún producto")
+    productos = {k: p for k, p in productos.items() if not excluido(f"{p.get('marca', '')} {p['nombre']}", cfg)}
 
     avisos = []
     aires = comparar_aires(productos, estado, cfg)
