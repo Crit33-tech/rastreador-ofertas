@@ -38,6 +38,23 @@ VTEX = {
 CATEGORIA_AIRES = "https://www.falabella.com.pe/falabella-pe/category/cat6370580/Aire-Acondicionado?"
 PAGINAS_CATEGORIA_AIRES = 12
 CATEGORIA_PERFUMES = "https://www.falabella.com.pe/falabella-pe/category/cat40727/Perfumes?"  # solo Falabella
+# De la categoría de perfumes solo pasan estas marcas, de diseñador y de alta perfumería
+# (quedan fuera las de catálogo, las árabes y las de famosos). config.json puede cambiarlas con "marcas_perfume"
+MARCAS_PERFUME = (
+    "abercrombie & fitch", "acqua di parma", "adolfo dominguez", "agatha ruiz de la prada", "azzaro",
+    "banana republic", "benetton", "boss", "burberry", "bvlgari", "cacharel", "calvin klein", "carolina herrera",
+    "cartier", "carven", "chanel", "chloe", "coach", "creed", "davidoff", "derek lam", "diesel", "dior", "diptyque",
+    "dkny", "dolce&gabbana", "donna karan", "dsquared2", "elie saab", "escada", "estee lauder", "ferragamo",
+    "giorgio armani", "givenchy", "gucci", "guerlain", "guess", "halston", "hermes", "hugo boss", "issey miyake",
+    "j del pozo", "jean paul gaultier", "jimmy choo", "jo malone", "joop", "juliette has a gun", "karl lagerfeld",
+    "kate spade", "kenzo", "kilian", "lacoste", "lancome", "lanvin", "mancera", "maison margiela", "marc jacobs",
+    "michael kors", "miu miu", "montale", "montblanc", "moschino", "mugler", "narciso rodriguez", "nina ricci",
+    "nishane", "oscar de la renta", "parfums chloe", "parfums de marly", "perry ellis", "prada", "rabanne",
+    "ralph lauren", "rochas", "tom ford", "tommy hilfiger", "tous", "trussardi", "tumi", "valentino", "vera wang",
+    "versace", "victorio & lucchino", "viktor & rolf", "vince camuto", "xerjoff", "yves saint laurent",
+)
+# Perfumes que no son el frasco original completo
+PERFUME_ALTERADO = r"decant|inspirad|tester|probador|imitacion|alternativ|equivalen|feromon|recargad"
 # No se avisa de lo que contenga estas palabras (config.json puede cambiarlas con "excluir")
 EXCLUIR = ("generic", "aspirador")
 TOTTUS = "https://tottus.falabella.com.pe/tottus-pe/search?"  # misma plataforma que Falabella
@@ -75,6 +92,7 @@ def leer_producto(r):
         return None
     return {
         "id": str(r["skuId"]),
+        "marca": r.get("brand", ""),
         "nombre": f"{r.get('brand', '')} {r.get('displayName', '')}".strip(),
         "url": r.get("url", ""),
         "vendedor": r.get("sellerName", ""),
@@ -259,6 +277,12 @@ def excluido(texto, cfg):
     return any(simple(palabra) in t for palabra in cfg.get("excluir", EXCLUIR))
 
 
+def es_perfume_de_marca(p, cfg):
+    marcas = {simple(m) for m in cfg.get("marcas_perfume", MARCAS_PERFUME)}
+    marca = simple(p.get("marca") or "").strip()
+    return marca in marcas and not re.search(PERFUME_ALTERADO, simple(p["nombre"]))
+
+
 def es_accesorio(nombre):
     """Es accesorio si la palabra que lo delata aparece antes de decir que es un aire acondicionado."""
     n = simple(nombre)
@@ -440,26 +464,27 @@ def leer_tienda(clave, cfg):
     for busqueda in dict.fromkeys(cfg["busquedas"] + BUSQUEDAS_AIRES):
         if excluido(busqueda, cfg):
             continue
-        solo_aires = busqueda.startswith("aire acondicionado")
+        filtro = es_equipo_aire if busqueda.startswith("aire acondicionado") else None
         for pagina in range(1, cfg["paginas_por_busqueda"] + 1):
-            consultas.append((f"'{busqueda}' página {pagina}", functools.partial(leer, busqueda, pagina), solo_aires))
+            consultas.append((f"'{busqueda}' página {pagina}", functools.partial(leer, busqueda, pagina), filtro))
     if clave == "falabella":
         # la búsqueda de Falabella muestra muy pocos aires; su categoría los trae todos
         for pagina in range(1, PAGINAS_CATEGORIA_AIRES + 1):
             url = CATEGORIA_AIRES + f"page={pagina}"
-            consultas.append((f"categoría de aires página {pagina}", functools.partial(leer_listado, url), True))
+            consultas.append((f"categoría de aires página {pagina}", functools.partial(leer_listado, url), es_equipo_aire))
         # hay miles de perfumes: la primera página y otras que van rotando
         turno = int(time.time() // 300)
         rotativas = paginas_rotativas(cfg.get("total_paginas_perfumes", 208), cfg.get("paginas_perfumes", 6), turno)
         for pagina in [1] + rotativas:
             url = CATEGORIA_PERFUMES + f"page={pagina}"
-            consultas.append((f"categoría de perfumes página {pagina}", functools.partial(leer_listado, url), False))
+            consultas.append((f"categoría de perfumes página {pagina}", functools.partial(leer_listado, url),
+                              functools.partial(es_perfume_de_marca, cfg=cfg)))
 
     productos, fallos = {}, 0
-    for descripcion, consultar, solo_aires in consultas:
+    for descripcion, consultar, filtro in consultas:
         try:
             for p in consultar():
-                if not solo_aires or es_equipo_aire(p):
+                if not filtro or filtro(p):
                     productos[p["id"]] = {**p, "tienda": tienda}
         except Exception as e:
             fallos += 1
