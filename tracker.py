@@ -425,31 +425,42 @@ def telegram(metodo, **datos):
         raise RuntimeError(f"Telegram respondió {e.code}") from None
 
 
-def enviar(texto, foto=None):
+def enviar(texto, foto=None, boton=None):
+    """boton = (texto, dirección) para el botón que va debajo del mensaje."""
     chat = os.environ.get("TELEGRAM_CHAT_ID")
     if not chat:
         sys.exit("Falta la variable TELEGRAM_CHAT_ID")
+    extra = {}
+    if boton:
+        extra["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": boton[0], "url": boton[1]}]]})
     if foto:
         try:
-            telegram("sendPhoto", chat_id=chat, photo=foto, caption=texto, parse_mode="HTML")
+            telegram("sendPhoto", chat_id=chat, photo=foto, caption=texto, parse_mode="HTML", **extra)
             return
         except RuntimeError as e:
             # si Telegram no acepta la imagen, el aviso sale igual como texto
             print(f"Sin foto: {e}", file=sys.stderr)
-    telegram("sendMessage", chat_id=chat, text=texto, parse_mode="HTML")
+    telegram("sendMessage", chat_id=chat, text=texto, parse_mode="HTML", **extra)
 
 
 def mensaje(p, error, motivo):
-    titulo = "🚨 POSIBLE ERROR DE PRECIO" if error else "🔥 OFERTA"
+    """Nombre, precio y precio tachado; solo se añade lo que haga falta saber antes de comprar."""
     actual = min(v for v in (p["precio"], p["tarjeta"]) if v)
     linea = f"💰 <b>S/ {actual:,.2f}</b>"
     if actual == p["tarjeta"] and actual != p["precio"]:
         linea += " con tarjeta CMR"
     if p["normal"] and p["normal"] > actual:
         linea += f"  (-{(1 - actual / p['normal']) * 100:.0f}%)\n<s>S/ {p['normal']:,.2f}</s>"
-    return (f"<b>{titulo}</b>\n{html.escape(p['nombre'])}\n{linea}\n\n{motivo}\n"
-            f"Tienda: {p['tienda']} | Vende: {html.escape(p['vendedor'])}\n"
-            f"<a href=\"{html.escape(p['url'])}\">Ver en la tienda</a>")
+    lineas = ["<b>🚨 POSIBLE ERROR DE PRECIO</b>"] if error else []
+    lineas += [f"<a href=\"{html.escape(p['url'])}\">{html.escape(p['nombre'])}</a>", linea]
+    # el descuento de un producto nuevo ya se ve en el precio; las bajadas y comparaciones hay que explicarlas
+    razon, *notas = motivo.split("\n")
+    if "de descuento:" not in razon:
+        lineas.append(razon)
+    lineas += notas
+    if simple(p["vendedor"]).replace(" ", "") not in ("", simple(p["tienda"]).replace(" ", "")):
+        lineas.append(f"Vende: {html.escape(p['vendedor'])}")
+    return "\n".join(lineas)
 
 
 def leer_tienda(clave, cfg):
@@ -474,7 +485,7 @@ def leer_tienda(clave, cfg):
             consultas.append((f"categoría de aires página {pagina}", functools.partial(leer_listado, url), es_equipo_aire))
         # hay miles de perfumes: la primera página y otras que van rotando
         turno = int(time.time() // 300)
-        rotativas = paginas_rotativas(cfg.get("total_paginas_perfumes", 208), cfg.get("paginas_perfumes", 6), turno)
+        rotativas = paginas_rotativas(cfg.get("total_paginas_perfumes", 208), cfg.get("paginas_perfumes", 30), turno)
         for pagina in [1] + rotativas:
             url = CATEGORIA_PERFUMES + f"page={pagina}"
             consultas.append((f"categoría de perfumes página {pagina}", functools.partial(leer_listado, url),
@@ -549,7 +560,7 @@ def vuelta(simular):
             print("\n" + mensaje(p, error, motivo))
         else:
             try:
-                enviar(mensaje(p, error, motivo), p.get("foto"))
+                enviar(mensaje(p, error, motivo), p.get("foto"), (f"🛒 Ver en {p['tienda']}", p["url"]))
                 time.sleep(1.2)
             except Exception as e:
                 print(f"No se pudo avisar: {e}", file=sys.stderr)
