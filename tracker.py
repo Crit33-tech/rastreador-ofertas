@@ -20,6 +20,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -378,6 +379,8 @@ def evaluar(p, previo, cfg):
     previo guarda el precio más bajo visto antes; así una oferta que se va y vuelve no avisa otra vez.
     """
     mejores = []
+    umbral_perfume = cfg.get("descuento_perfumes_pct", 50) if p.get("perfume") else None
+    descuento_nuevo = umbral_perfume or cfg["avisar_descuento_nuevo_pct"]
     if previo and not (previo.get("precio") or previo.get("tarjeta")):
         previo = None
     for clave, etiqueta in (("precio", "precio"), ("tarjeta", "precio con tarjeta CMR")):
@@ -385,6 +388,9 @@ def evaluar(p, previo, cfg):
         if actual is None or actual < cfg["precio_minimo"]:
             continue
         minimo = previo.get(clave) if previo else None
+        # en perfumes, además, el descuento total (sobre el tachado o sobre lo visto antes) debe superar el umbral
+        if umbral_perfume and (1 - actual / max(p["normal"] or 0, minimo or 0, actual)) * 100 <= umbral_perfume:
+            continue
         if minimo:
             pct = (1 - actual / minimo) * 100
             if pct >= cfg["avisar_bajada_pct"]:
@@ -392,7 +398,7 @@ def evaluar(p, previo, cfg):
                 mejores.append((error, pct, f"El {etiqueta} bajó {pct:.0f}%: antes S/ {minimo:,.2f}, ahora S/ {actual:,.2f}"))
         elif p["normal"] and not previo:
             pct = (1 - actual / p["normal"]) * 100
-            if pct >= cfg["avisar_descuento_nuevo_pct"]:
+            if pct >= descuento_nuevo:
                 error = pct >= cfg["error_descuento_pct"]
                 mejores.append((error, pct, f"{pct:.0f}% de descuento: S/ {actual:,.2f} ({etiqueta}), tachado S/ {p['normal']:,.2f}"))
     if not mejores:
@@ -413,16 +419,40 @@ def actualizar(previo, p, hoy):
     return nuevo
 
 
-def telegram(metodo, **datos):
+def formulario(datos, foto):
+    """Arma el envío de un archivo: devuelve (cuerpo, tipo de contenido)."""
+    limite = "----rastreador" + uuid.uuid4().hex
+    partes = [f'--{limite}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+              for k, v in datos.items()]
+    partes.append(f'--{limite}\r\nContent-Disposition: form-data; name="photo"; filename="foto.jpg"\r\n'
+                  "Content-Type: application/octet-stream\r\n\r\n".encode() + foto + f"\r\n--{limite}--\r\n".encode())
+    return b"".join(partes), f"multipart/form-data; boundary={limite}"
+
+
+def descargar(url):
+    req = urllib.request.Request(url, headers={"User-Agent": AGENTE, "Accept": "image/jpeg,image/png"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def telegram(metodo, archivo=None, **datos):
     token = os.environ.get("TELEGRAM_TOKEN")
     if not token:
         sys.exit("Falta la variable TELEGRAM_TOKEN")
-    cuerpo = urllib.parse.urlencode(datos).encode() if datos else None
+    tipo = None
+    if archivo:
+        cuerpo, tipo = formulario(datos, archivo)
+    else:
+        cuerpo = urllib.parse.urlencode(datos).encode() if datos else None
     try:
-        return json.loads(pedir(f"https://api.telegram.org/bot{token}/{metodo}", cuerpo))
+        return json.loads(pedir(f"https://api.telegram.org/bot{token}/{metodo}", cuerpo, tipo))
     except urllib.error.HTTPError as e:
         # sin encadenar la excepción, para que la URL con el token no salga en los registros
-        raise RuntimeError(f"Telegram respondió {e.code}") from None
+        try:
+            detalle = json.loads(e.read()).get("description", "")
+        except Exception:
+            detalle = ""
+        raise RuntimeError(f"Telegram respondió {e.code} {detalle}".strip()) from None
 
 
 def enviar(texto, foto=None, boton=None):
@@ -434,12 +464,18 @@ def enviar(texto, foto=None, boton=None):
     if boton:
         extra["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": boton[0], "url": boton[1]}]]})
     if foto:
+        datos = {"chat_id": chat, "caption": texto, "parse_mode": "HTML", **extra}
         try:
-            telegram("sendPhoto", chat_id=chat, photo=foto, caption=texto, parse_mode="HTML", **extra)
+            telegram("sendPhoto", photo=foto, **datos)
             return
         except RuntimeError as e:
-            # si Telegram no acepta la imagen, el aviso sale igual como texto
-            print(f"Sin foto: {e}", file=sys.stderr)
+            print(f"Telegram no pudo tomar la foto de la tienda: {e}", file=sys.stderr)
+        try:
+            telegram("sendPhoto", archivo=descargar(foto), **datos)
+            return
+        except Exception as e:
+            # sin foto, el aviso sale igual como texto; el ::warning:: queda visible en GitHub
+            print(f"::warning::Aviso enviado sin foto ({foto}): {e}")
     telegram("sendMessage", chat_id=chat, text=texto, parse_mode="HTML", **extra)
 
 
@@ -496,6 +532,8 @@ def leer_tienda(clave, cfg):
         try:
             for p in consultar():
                 if not filtro or filtro(p):
+                    if descripcion.startswith("categoría de perfumes"):
+                        p = {**p, "perfume": True}
                     productos[p["id"]] = {**p, "tienda": tienda}
         except Exception as e:
             fallos += 1
